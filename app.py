@@ -41,23 +41,106 @@ NUTRIENT_COLS = {
     "folate": "Folate (µg)",
 }
 
-# UK adult daily reference baselines (per-100g scaled comparisons)
-BASE_TARGETS = {
-    "Energy (kcal) (kcal)": (2000.0, "kcal", "energy"),
-    "Fat (g)": (70.0, "g", "fat"),
-    "Carbohydrate (g)": (260.0, "g", "carbs"),
-    "AOAC fibre (g)": (30.0, "g", "fibre"),
-    "Protein (g)": (50.0, "g", "protein"),
-    "Total sugars (g)": (90.0, "g", "sugars"),
-    "Sodium (mg)": (2400.0, "mg", "sodium"),
-    "Iron (mg)": (8.7, "mg", "iron"),
-    "Calcium (mg)": (700.0, "mg", "calcium"),
-    "Potassium (mg)": (3500.0, "mg", "potassium"),
-    "Magnesium (mg)": (300.0, "mg", "magnesium"),
-    "Zinc (mg)": (9.5, "mg", "zinc"),
-    "Vitamin D (µg)": (10.0, "µg", "vitamin D"),
-    "Vitamin C (mg)": (40.0, "mg", "vitamin C"),
-    "Folate (µg)": (200.0, "µg", "folate"),
+NUTRIENT_META = {
+    "Energy (kcal) (kcal)": ("kcal", "energy"),
+    "Fat (g)": ("g", "fat"),
+    "Carbohydrate (g)": ("g", "carbs"),
+    "AOAC fibre (g)": ("g", "fibre"),
+    "Protein (g)": ("g", "protein"),
+    "Total sugars (g)": ("g", "sugars"),
+    "Sodium (mg)": ("mg", "sodium"),
+    "Iron (mg)": ("mg", "iron"),
+    "Calcium (mg)": ("mg", "calcium"),
+    "Potassium (mg)": ("mg", "potassium"),
+    "Magnesium (mg)": ("mg", "magnesium"),
+    "Zinc (mg)": ("mg", "zinc"),
+    "Vitamin D (µg)": ("µg", "vitamin D"),
+    "Vitamin C (mg)": ("mg", "vitamin C"),
+    "Folate (µg)": ("µg", "folate"),
+}
+
+# Separate reference-baseline profiles joined at summary time (CoFID remains per-100g)
+REFERENCE_PROFILES = {
+    "50+ Male (UK RNI)": {
+        "label": "UK 50+ Male RNI",
+        "targets": {
+            "Energy (kcal) (kcal)": 2000.0,
+            "Fat (g)": 70.0,
+            "Carbohydrate (g)": 260.0,
+            "AOAC fibre (g)": 30.0,
+            "Protein (g)": 53.3,
+            "Total sugars (g)": 90.0,
+            "Sodium (mg)": 2400.0,
+            "Iron (mg)": 8.7,
+            "Calcium (mg)": 700.0,
+            "Potassium (mg)": 3500.0,
+            "Magnesium (mg)": 300.0,
+            "Zinc (mg)": 9.5,
+            "Vitamin D (µg)": 10.0,
+            "Vitamin C (mg)": 40.0,
+            "Folate (µg)": 200.0,
+        },
+    },
+    "50+ Female (UK RNI)": {
+        "label": "UK 50+ Female RNI",
+        "targets": {
+            "Energy (kcal) (kcal)": 2000.0,
+            "Fat (g)": 70.0,
+            "Carbohydrate (g)": 260.0,
+            "AOAC fibre (g)": 30.0,
+            "Protein (g)": 46.5,
+            "Total sugars (g)": 90.0,
+            "Sodium (mg)": 2400.0,
+            "Iron (mg)": 8.7,
+            "Calcium (mg)": 700.0,
+            "Potassium (mg)": 3500.0,
+            "Magnesium (mg)": 270.0,
+            "Zinc (mg)": 7.0,
+            "Vitamin D (µg)": 10.0,
+            "Vitamin C (mg)": 40.0,
+            "Folate (µg)": 200.0,
+        },
+    },
+    "19–50 Male (UK RNI)": {
+        "label": "UK 19–50 Male RNI",
+        "targets": {
+            "Energy (kcal) (kcal)": 2500.0,
+            "Fat (g)": 95.0,
+            "Carbohydrate (g)": 333.0,
+            "AOAC fibre (g)": 30.0,
+            "Protein (g)": 55.5,
+            "Total sugars (g)": 90.0,
+            "Sodium (mg)": 2400.0,
+            "Iron (mg)": 8.7,
+            "Calcium (mg)": 700.0,
+            "Potassium (mg)": 3500.0,
+            "Magnesium (mg)": 300.0,
+            "Zinc (mg)": 9.5,
+            "Vitamin D (µg)": 10.0,
+            "Vitamin C (mg)": 40.0,
+            "Folate (µg)": 200.0,
+        },
+    },
+    "Adult Label RI (Generic)": {
+        "label": "Generic Adult Label RI",
+        "targets": {
+            "Energy (kcal) (kcal)": 2000.0,
+            "Fat (g)": 70.0,
+            "Carbohydrate (g)": 260.0,
+            "AOAC fibre (g)": 30.0,
+            "Protein (g)": 50.0,
+            "Total sugars (g)": 90.0,
+            "Sodium (mg)": 2400.0,
+            "Iron (mg)": 14.0,
+            "Calcium (mg)": 800.0,
+            "Potassium (mg)": 2000.0,
+            "Magnesium (mg)": 375.0,
+            "Zinc (mg)": 10.0,
+            "Vitamin D (µg)": 5.0,
+            "Vitamin C (mg)": 80.0,
+            "Folate (µg)": 200.0,
+        },
+    },
 }
 
 SUMMARY_COLS = [
@@ -165,19 +248,28 @@ def split_meal_items(question: str) -> list[tuple[str, float, str, bool]]:
     return items
 
 
-def _pct_ri(col: str, value: float, energy_target: float) -> str:
-    if col not in BASE_TARGETS:
+def build_active_profile(profile_key: str, energy_override: float | None) -> dict:
+    base = REFERENCE_PROFILES[profile_key]
+    targets = dict(base["targets"])
+    label = base["label"]
+    if energy_override is not None:
+        targets["Energy (kcal) (kcal)"] = energy_override
+        label = f"{label}, {int(energy_override):,} kcal guide"
+    return {"label": label, "targets": targets}
+
+
+def _pct_profile(col: str, value: float, profile: dict) -> str:
+    target = profile["targets"].get(col)
+    if not target:
         return ""
-    target, _, _ = BASE_TARGETS[col]
-    denom = energy_target if col == "Energy (kcal) (kcal)" else target
-    pct = (value / denom) * 100.0
-    return f" (~{pct:.0f}% RI)"
+    pct = (value / target) * 100.0
+    return f" (~{pct:.0f}%)"
 
 
 def _scale_row(row: pd.Series, grams: float) -> dict[str, float | None]:
     factor = grams / 100.0
     out: dict[str, float | None] = {}
-    for col in BASE_TARGETS:
+    for col in NUTRIENT_META:
         val = row.get(col)
         out[col] = float(val) * factor if col in row.index and pd.notna(val) else None
     return out
@@ -188,7 +280,7 @@ def _format_single_item(
     grams: float,
     note: str,
     requested_cols: list[str],
-    energy_target: float,
+    profile: dict,
 ) -> str:
     scaled = _scale_row(row, grams)
     name = row["Food Name"]
@@ -200,20 +292,19 @@ def _format_single_item(
         val = scaled.get(col)
         if val is None:
             continue
-        target, unit, label = BASE_TARGETS.get(col, (1.0, "", col.split(" (")[0].lower()))
-        _ = target
-        parts.append(f"**{val:.1f} {unit}** {label}{_pct_ri(col, val, energy_target)}")
+        unit, label = NUTRIENT_META.get(col, ("", col.split(" (")[0].lower()))
+        parts.append(f"**{val:.1f} {unit}** {label}{_pct_profile(col, val, profile)}")
 
     body = ", ".join(parts) if parts else "no recorded figures for the requested nutrients"
-    return f"**{name}** (`{code}`, {note}): {body}."
+    return f"**{name}** (`{code}`, {note}): {body} *(vs. {profile['label']})*."
 
 
 def _format_meal(
     entries: list[tuple[pd.Series, float, str, bool]],
     requested_cols: list[str],
-    energy_target: float,
+    profile: dict,
 ) -> str:
-    cols = requested_cols if requested_cols else [c for c in SUMMARY_COLS]
+    cols = requested_cols if requested_cols else list(SUMMARY_COLS)
     totals = {col: 0.0 for col in cols}
     has_any = {col: False for col in cols}
     lines = []
@@ -228,7 +319,7 @@ def _format_meal(
             if val is not None:
                 totals[col] += val
                 has_any[col] = True
-                _, unit, label = BASE_TARGETS.get(col, (1.0, "", col.split(" (")[0].lower()))
+                unit, label = NUTRIENT_META.get(col, ("", col.split(" (")[0].lower()))
                 parts.append(f"{val:.1f} {unit} {label}")
         summary = ", ".join(parts) if parts else "no numeric data"
         lines.append(f"- **{row['Food Name']}** (`{row['Food Code']}`, {note}) — {summary}")
@@ -237,14 +328,18 @@ def _format_meal(
     for col in cols:
         if has_any[col]:
             val = totals[col]
-            _, unit, label = BASE_TARGETS.get(col, (1.0, "", col.split(" (")[0].lower()))
-            total_bits.append(f"**{val:.1f} {unit}** {label}{_pct_ri(col, val, energy_target)}")
+            unit, label = NUTRIENT_META.get(col, ("", col.split(" (")[0].lower()))
+            total_bits.append(f"**{val:.1f} {unit}** {label}{_pct_profile(col, val, profile)}")
 
-    footer = "Includes rough portion estimates for unweighed items." if any_est else "Scaled from CoFID per-100g entries."
+    footer = (
+        "Includes rough portion estimates for unweighed items."
+        if any_est
+        else "Scaled from CoFID per-100g entries."
+    )
     return (
         "Meal breakdown:\n"
         + "\n".join(lines)
-        + "\n\n**Meal total:** "
+        + f"\n\n**Meal total (vs. {profile['label']}):** "
         + (", ".join(total_bits) if total_bits else "insufficient numeric data")
         + f"\n\n*{footer}*"
     )
@@ -252,26 +347,40 @@ def _format_meal(
 
 def main() -> None:
     st.title("📊 CoFID Nutrition Q&A Bot")
-    st.caption("McCance & Widdowson (2021) — scaled from per-100g reference values with UK RI guides")
+    st.caption("McCance & Widdowson (2021) — per-100g food data joined with selectable UK reference profiles")
 
     if not DATA_PATH.exists():
         st.error("Missing `data/cofid_foods.parquet`.")
         st.stop()
 
     with st.expander("Reference baseline & dataset", expanded=False):
-        energy_target = st.radio(
+        profile_key = st.selectbox(
+            "Age & sex reference profile",
+            options=list(REFERENCE_PROFILES.keys()),
+            index=0,
+        )
+        energy_mode = st.radio(
             "Daily energy guide",
-            options=[2000.0, 2500.0],
-            format_func=lambda x: f"{int(x):,} kcal/day",
+            options=["Profile default", "2,000 kcal", "2,500 kcal"],
             horizontal=True,
         )
+        energy_override = {
+            "Profile default": None,
+            "2,000 kcal": 2000.0,
+            "2,500 kcal": 2500.0,
+        }[energy_mode]
+
         df, vec, matrix, simplicity = load_data(DATA_PATH)
         search = st.text_input("Filter foods")
         view = df[df["Food Name"].str.contains(search, case=False, na=False)] if search else df
         st.dataframe(view.head(25), use_container_width=True, hide_index=True)
 
     if "df" not in locals():
+        profile_key = "50+ Male (UK RNI)"
+        energy_override = None
         df, vec, matrix, simplicity = load_data(DATA_PATH)
+
+    profile = build_active_profile(profile_key, energy_override)
 
     st.session_state.setdefault(
         "messages",
@@ -293,7 +402,6 @@ def main() -> None:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
 
-    # Per-item disambiguation when any component of a query is ambiguous
     if st.session_state.pending_meal is not None:
         meal_state = st.session_state.pending_meal
         slot = st.session_state.pending_slot
@@ -316,9 +424,9 @@ def main() -> None:
                         for it in meal_state
                     ]
                     reply = (
-                        _format_single_item(*entries[0], st.session_state.pending_nutrients, energy_target)
+                        _format_single_item(*entries[0], st.session_state.pending_nutrients, profile)
                         if len(entries) == 1
-                        else _format_meal(entries, st.session_state.pending_nutrients, energy_target)
+                        else _format_meal(entries, st.session_state.pending_nutrients, profile)
                     )
                     st.session_state.messages.append({"role": "assistant", "content": reply})
                     st.session_state.pending_meal = None
@@ -371,9 +479,9 @@ def main() -> None:
                 for it in meal_state
             ]
             reply = (
-                _format_single_item(*entries[0], requested, energy_target)
+                _format_single_item(*entries[0], requested, profile)
                 if len(entries) == 1
-                else _format_meal(entries, requested, energy_target)
+                else _format_meal(entries, requested, profile)
             )
             st.session_state.pending_meal = None
 
