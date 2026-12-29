@@ -1,5 +1,6 @@
 from pathlib import Path
 import re
+import altair as alt
 import numpy as np
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -159,6 +160,12 @@ TABLE_COLS = [
     ("Protein (g)", "Protein"),
 ]
 
+FOOD_CODE_OVERRIDES = {
+    "pouch pilau rice": "11-968",
+    "pilau rice": "11-968",
+    "plain naan": "11-973",
+}
+
 COMPOSITE_RE = re.compile(
     r"\b(sandwich|curry|pie|pizza|takeaway|battered|roast|casserole|stew|fu yung|salad)\b",
     re.I,
@@ -308,11 +315,67 @@ def _format_single_item(
     return f"**{name}** (`{code}`, {note}): {body} *(vs. {profile['label']})*."
 
 
+def _build_meal_chart_payload(
+    entries: list[tuple[pd.Series, float, str, bool]],
+    cols: list[str],
+    profile: dict,
+) -> dict:
+    totals = {col: 0.0 for col in cols}
+    has_any = {col: False for col in cols}
+    item_energy = []
+
+    for row, grams, note, _ in entries:
+        scaled = _scale_row(row, grams)
+        for col in cols:
+            val = scaled.get(col)
+            if val is not None:
+                totals[col] += val
+                has_any[col] = True
+        kcal_val = scaled.get("Energy (kcal) (kcal)")
+        if kcal_val is not None:
+            item_energy.append(
+                {
+                    "Item": f"{row['Food Name']} ({note})",
+                    "kcal": float(kcal_val),
+                }
+            )
+
+    bar_rows = []
+    label_lookup = dict(TABLE_COLS)
+    for col in cols:
+        target = profile["targets"].get(col)
+        if has_any[col] and target:
+            val = totals[col]
+            unit, _ = NUTRIENT_META.get(col, ("", ""))
+            pct = (val / target) * 100.0
+            bar_rows.append(
+                {
+                    "Nutrient": label_lookup.get(col, col.split(" (")[0]),
+                    "Pct": round(pct, 1),
+                    "Status": "Over 100%" if pct > 100.0 else "Within 100%",
+                    "Detail": f"{val:.1f} / {target:.1f} {unit} ({pct:.0f}%)",
+                }
+            )
+
+    energy_target = float(profile["targets"].get("Energy (kcal) (kcal)", 2000.0))
+    meal_kcal = float(totals.get("Energy (kcal) (kcal)", 0.0))
+    remaining_kcal = max(energy_target - meal_kcal, 0.0)
+
+    return {
+        "profile_label": profile["label"],
+        "bar_rows": bar_rows,
+        "energy_target": energy_target,
+        "meal_kcal": meal_kcal,
+        "remaining_kcal": remaining_kcal,
+        "item_energy": item_energy,
+    }
+
+
 def _format_meal(
     entries: list[tuple[pd.Series, float, str, bool]],
     requested_cols: list[str],
     profile: dict,
-) -> str:
+) -> tuple[str, dict]:
     cols = requested_cols if requested_cols else [c for c, _ in TABLE_COLS]
     headers = [label for col, label in TABLE_COLS if col in cols]
     if not headers:
@@ -367,7 +430,73 @@ def _format_meal(
         if any_est
         else "Scaled from CoFID per-100g entries."
     )
-    return "\n".join(rows) + f"\n\n*{footer}*"
+    markdown = "\n".join(rows) + f"\n\n*{footer}*"
+    chart_payload = _build_meal_chart_payload(entries, cols, profile)
+    return markdown, chart_payload
+
+
+def _render_meal_charts(payload: dict, msg_idx: int) -> None:
+    bar_rows = payload.get("bar_rows") or []
+    if not bar_rows:
+        return
+
+    st.caption(f"% of daily baseline vs. 100% — {payload['profile_label']}")
+    bar_df = pd.DataFrame(bar_rows)
+    bars = (
+        alt.Chart(bar_df)
+        .mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4)
+        .encode(
+            y=alt.Y("Nutrient:N", sort=None, title=None),
+            x=alt.X("Pct:Q", title="% of daily baseline"),
+            color=alt.Color(
+                "Status:N",
+                scale=alt.Scale(
+                    domain=["Within 100%", "Over 100%"],
+                    range=["#2b7bba", "#d95f02"],
+                ),
+                legend=None,
+            ),
+            tooltip=["Nutrient:N", "Detail:N"],
+        )
+    )
+    ref_line = (
+        alt.Chart(pd.DataFrame({"x": [100.0]}))
+        .mark_rule(strokeDash=[5, 4], color="#666666")
+        .encode(x="x:Q")
+    )
+    st.altair_chart((bars + ref_line).properties(height=210), use_container_width=True)
+
+    if st.checkbox("Show energy pie chart", key=f"pie_toggle_{msg_idx}", value=False):
+        mode = st.radio(
+            "Pie breakdown",
+            options=["Daily guide (meal vs. remaining)", "Meal item kcal shares"],
+            horizontal=True,
+            key=f"pie_mode_{msg_idx}",
+        )
+        if mode == "Daily guide (meal vs. remaining)":
+            pie_df = pd.DataFrame(
+                [
+                    {"Slice": "This meal", "kcal": payload["meal_kcal"]},
+                    {"Slice": "Remaining guide", "kcal": payload["remaining_kcal"]},
+                ]
+            )
+        else:
+            pie_df = pd.DataFrame(payload.get("item_energy") or [])
+            if not pie_df.empty:
+                pie_df = pie_df.rename(columns={"Item": "Slice"})
+
+        if not pie_df.empty and pie_df["kcal"].sum() > 0:
+            pie = (
+                alt.Chart(pie_df)
+                .mark_arc(innerRadius=0)
+                .encode(
+                    theta=alt.Theta("kcal:Q"),
+                    color=alt.Color("Slice:N", legend=alt.Legend(title=None)),
+                    tooltip=["Slice:N", alt.Tooltip("kcal:Q", format=".0f")],
+                )
+                .properties(height=230)
+            )
+            st.altair_chart(pie, use_container_width=True)
 
 
 def main() -> None:
@@ -416,6 +545,7 @@ def main() -> None:
                     "Ask about a food or meal—for example *400g chicken tikka masala plus two plain naan "
                     "and pouch pilau rice*."
                 ),
+                "chart": None,
             }
         ],
     )
@@ -423,9 +553,11 @@ def main() -> None:
     st.session_state.setdefault("pending_slot", 0)
     st.session_state.setdefault("pending_nutrients", [])
 
-    for msg in st.session_state.messages:
+    for idx, msg in enumerate(st.session_state.messages):
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
+            if msg.get("chart"):
+                _render_meal_charts(msg["chart"], idx)
 
     if st.session_state.pending_meal is not None:
         meal_state = st.session_state.pending_meal
@@ -448,12 +580,16 @@ def main() -> None:
                         (it["selected_row"], it["grams"], it["note"], it["is_est"])
                         for it in meal_state
                     ]
-                    reply = (
-                        _format_single_item(*entries[0], st.session_state.pending_nutrients, profile)
-                        if len(entries) == 1
-                        else _format_meal(entries, st.session_state.pending_nutrients, profile)
+                    if len(entries) == 1:
+                        reply = _format_single_item(*entries[0], st.session_state.pending_nutrients, profile)
+                        chart_payload = None
+                    else:
+                        reply, chart_payload = _format_meal(
+                            entries, st.session_state.pending_nutrients, profile
+                        )
+                    st.session_state.messages.append(
+                        {"role": "assistant", "content": reply, "chart": chart_payload}
                     )
-                    st.session_state.messages.append({"role": "assistant", "content": reply})
                     st.session_state.pending_meal = None
                     st.session_state.pending_slot = 0
                     st.session_state.pending_nutrients = []
@@ -461,7 +597,7 @@ def main() -> None:
 
     prompt = st.chat_input("Ask a nutrition question...")
     if prompt:
-        st.session_state.messages.append({"role": "user", "content": prompt})
+        st.session_state.messages.append({"role": "user", "content": prompt, "chart": None})
         q_low = prompt.lower()
         requested = list(
             dict.fromkeys(
@@ -474,9 +610,17 @@ def main() -> None:
         ambiguous_idx = None
 
         for idx, (phrase, grams, note, is_est) in enumerate(parsed):
-            cands = retrieve_candidates(phrase, df, vec, matrix, simplicity, top_k=4)
-            top1, top2 = cands.iloc[0], cands.iloc[1]
-            confident = (top1["_score"] - top2["_score"]) >= 0.05 and top1["_sim"] >= 0.15
+            override_code = FOOD_CODE_OVERRIDES.get(phrase)
+            override_df = df[df["Food Code"] == override_code] if override_code else pd.DataFrame()
+            if not override_df.empty:
+                top1 = override_df.iloc[0]
+                cands = pd.DataFrame([top1])
+                confident = True
+            else:
+                cands = retrieve_candidates(phrase, df, vec, matrix, simplicity, top_k=4)
+                top1, top2 = cands.iloc[0], cands.iloc[1]
+                confident = (top1["_score"] - top2["_score"]) >= 0.05 and top1["_sim"] >= 0.15
+
             meal_state.append(
                 {
                     "phrase": phrase,
@@ -490,6 +634,7 @@ def main() -> None:
             if not confident and ambiguous_idx is None:
                 ambiguous_idx = idx
 
+        chart_payload = None
         if ambiguous_idx is not None:
             st.session_state.pending_meal = meal_state
             st.session_state.pending_slot = ambiguous_idx
@@ -503,14 +648,15 @@ def main() -> None:
                 (it["selected_row"], it["grams"], it["note"], it["is_est"])
                 for it in meal_state
             ]
-            reply = (
-                _format_single_item(*entries[0], requested, profile)
-                if len(entries) == 1
-                else _format_meal(entries, requested, profile)
-            )
+            if len(entries) == 1:
+                reply = _format_single_item(*entries[0], requested, profile)
+            else:
+                reply, chart_payload = _format_meal(entries, requested, profile)
             st.session_state.pending_meal = None
 
-        st.session_state.messages.append({"role": "assistant", "content": reply})
+        st.session_state.messages.append(
+            {"role": "assistant", "content": reply, "chart": chart_payload}
+        )
         st.rerun()
 
 
