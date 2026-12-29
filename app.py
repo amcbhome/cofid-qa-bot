@@ -151,6 +151,14 @@ SUMMARY_COLS = [
     "Protein (g)",
 ]
 
+TABLE_COLS = [
+    ("Energy (kcal) (kcal)", "Energy"),
+    ("Fat (g)", "Fat"),
+    ("Carbohydrate (g)", "Carbs"),
+    ("AOAC fibre (g)", "Fibre"),
+    ("Protein (g)", "Protein"),
+]
+
 COMPOSITE_RE = re.compile(
     r"\b(sandwich|curry|pie|pizza|takeaway|battered|roast|casserole|stew|fu yung|salad)\b",
     re.I,
@@ -212,7 +220,7 @@ def split_meal_items(question: str) -> list[tuple[str, float, str, bool]]:
     )
     chunks = [c.strip() for c in re.split(r",|\bplus\b|\bwith\b|\band\b", q) if c.strip()]
     if not chunks:
-        return [(q, 100.0, "100g ref", False)]
+        return [(q, 100.0, "100g", False)]
 
     items = []
     for chunk in chunks:
@@ -239,10 +247,11 @@ def split_meal_items(question: str) -> list[tuple[str, float, str, bool]]:
         matched_default = next((g for k, g in DEFAULT_ITEM_GRAMS.items() if k in clean_phrase), None)
         if matched_default is not None:
             grams = count * matched_default
-            items.append((clean_phrase or phrase, grams, f"{count:g}× ~{grams:.0f}g est.", True))
+            note = f"{count:g}× est. (~{grams:.0f}g total)" if count != 1.0 else f"~{grams:.0f}g est."
+            items.append((clean_phrase or phrase, grams, note, True))
         else:
             grams = count * 100.0
-            note = f"{count:g}× 100g ref" if count != 1.0 else "100g ref"
+            note = f"{count:g}× 100g" if count != 1.0 else "100g"
             items.append((clean_phrase or phrase, grams, note, False))
 
     return items
@@ -304,45 +313,61 @@ def _format_meal(
     requested_cols: list[str],
     profile: dict,
 ) -> str:
-    cols = requested_cols if requested_cols else list(SUMMARY_COLS)
+    cols = requested_cols if requested_cols else [c for c, _ in TABLE_COLS]
+    headers = [label for col, label in TABLE_COLS if col in cols]
+    if not headers:
+        cols = list(SUMMARY_COLS)
+        headers = [col.split(" (")[0] for col in cols]
+
     totals = {col: 0.0 for col in cols}
     has_any = {col: False for col in cols}
-    lines = []
     any_est = False
+
+    header_row = "| Item (CoFID Code & Portion) | " + " | ".join(headers) + " |"
+    align_row = "|:---|" + "|".join([":---:"] * len(headers)) + "|"
+    rows = [header_row, align_row]
 
     for row, grams, note, is_est in entries:
         any_est = any_est or is_est
         scaled = _scale_row(row, grams)
-        parts = []
+        cells = []
         for col in cols:
             val = scaled.get(col)
             if val is not None:
                 totals[col] += val
                 has_any[col] = True
-                unit, label = NUTRIENT_META.get(col, ("", col.split(" (")[0].lower()))
-                parts.append(f"{val:.1f} {unit} {label}")
-        summary = ", ".join(parts) if parts else "no numeric data"
-        lines.append(f"- **{row['Food Name']}** (`{row['Food Code']}`, {note}) — {summary}")
+                unit, _ = NUTRIENT_META.get(col, ("", ""))
+                cells.append(f"{val:.1f} {unit}".strip())
+            else:
+                cells.append("—")
+        item_label = f"{row['Food Name']} (`{row['Food Code']}`, {note})"
+        rows.append(f"| {item_label} | " + " | ".join(cells) + " |")
 
-    total_bits = []
+    total_cells = []
+    pct_cells = []
     for col in cols:
         if has_any[col]:
             val = totals[col]
-            unit, label = NUTRIENT_META.get(col, ("", col.split(" (")[0].lower()))
-            total_bits.append(f"**{val:.1f} {unit}** {label}{_pct_profile(col, val, profile)}")
+            unit, _ = NUTRIENT_META.get(col, ("", ""))
+            total_cells.append(f"**{val:.1f} {unit}**".strip())
+            target = profile["targets"].get(col)
+            if target:
+                pct_cells.append(f"**~{(val / target) * 100.0:.0f}%**")
+            else:
+                pct_cells.append("—")
+        else:
+            total_cells.append("—")
+            pct_cells.append("—")
+
+    rows.append("| **Meal Total** | " + " | ".join(total_cells) + " |")
+    rows.append(f"| **% of {profile['label']}** | " + " | ".join(pct_cells) + " |")
 
     footer = (
         "Includes rough portion estimates for unweighed items."
         if any_est
         else "Scaled from CoFID per-100g entries."
     )
-    return (
-        "Meal breakdown:\n"
-        + "\n".join(lines)
-        + f"\n\n**Meal total (vs. {profile['label']}):** "
-        + (", ".join(total_bits) if total_bits else "insufficient numeric data")
-        + f"\n\n*{footer}*"
-    )
+    return "\n".join(rows) + f"\n\n*{footer}*"
 
 
 def main() -> None:
