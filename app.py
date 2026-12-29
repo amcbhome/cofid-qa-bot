@@ -387,4 +387,313 @@ def _build_meal_chart_payload(
 
 
 def _format_meal(
-    entries: list[tuple[pd.Series, float,
+    entries: list[tuple[pd.Series, float, str, bool]],
+    requested_cols: list[str],
+    profile: dict,
+) -> tuple[str, dict, str]:
+    cols = requested_cols if requested_cols else [c for c, _ in TABLE_COLS]
+    headers = [label for col, label in TABLE_COLS if col in cols]
+    if not headers:
+        cols = list(SUMMARY_COLS)
+        headers = [col.split(" (")[0] for col in cols]
+
+    totals = {col: 0.0 for col in cols}
+    has_any = {col: False for col in cols}
+
+    header_row = "| Item (CoFID Code & Portion) | " + " | ".join(headers) + " |"
+    align_row = "|:---|" + "|".join([":---:"] * len(headers)) + "|"
+    rows = [header_row, align_row]
+
+    for row, grams, note, _ in entries:
+        scaled = _scale_row(row, grams)
+        cells = []
+        for col in cols:
+            val = scaled.get(col)
+            if val is not None:
+                totals[col] += val
+                has_any[col] = True
+                unit, _ = NUTRIENT_META.get(col, ("", ""))
+                cells.append(f"{val:.1f} {unit}".strip())
+            else:
+                cells.append("—")
+        item_label = f"{row['Food Name']} (`{row['Food Code']}`, {note})"
+        rows.append(f"| {item_label} | " + " | ".join(cells) + " |")
+
+    total_cells = []
+    pct_cells = []
+    for col in cols:
+        if has_any[col]:
+            val = totals[col]
+            unit, _ = NUTRIENT_META.get(col, ("", ""))
+            total_cells.append(f"**{val:.1f} {unit}**".strip())
+            target = profile["targets"].get(col)
+            if target:
+                pct_cells.append(f"**~{(val / target) * 100.0:.0f}%**")
+            else:
+                pct_cells.append("—")
+        else:
+            total_cells.append("—")
+            pct_cells.append("—")
+
+    rows.append("| **Meal Total** | " + " | ".join(total_cells) + " |")
+    rows.append(f"| **% of {profile['label']}** | " + " | ".join(pct_cells) + " |")
+
+    health_note = (
+        "100%+ protein is not a problem as it sits above a population RNI floor rather than a "
+        "toxicity limit; your remaining quota on fat, energy, and fibre is usually the tighter "
+        "practical check—however, single-meal figures still depend on the rest of your day and "
+        "any personal medical advice."
+    )
+    markdown = "\n".join(rows)
+    chart_payload = _build_meal_chart_payload(entries, cols, profile)
+    return markdown, chart_payload, health_note
+
+
+def _render_meal_charts(payload: dict, msg_idx: int) -> None:
+    bar_rows = payload.get("bar_rows") or []
+    if not bar_rows:
+        return
+
+    st.caption(f"% of daily baseline vs. 100% — {payload['profile_label']}")
+    bar_df = pd.DataFrame(bar_rows)
+    bars = (
+        alt.Chart(bar_df)
+        .mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4)
+        .encode(
+            y=alt.Y("Nutrient:N", sort=None, title=None),
+            x=alt.X("Pct:Q", title="% of daily baseline"),
+            color=alt.Color(
+                "Status:N",
+                scale=alt.Scale(
+                    domain=["Within 100%", "Within RNI floor", "Above RNI floor", "Over 100%"],
+                    range=["#2b7bba", "#4c9a8a", "#2e7d5b", "#d95f02"],
+                ),
+                legend=alt.Legend(title=None, orient="bottom"),
+            ),
+            tooltip=["Nutrient:N", "Detail:N"],
+        )
+    )
+    ref_line = (
+        alt.Chart(pd.DataFrame({"x": [100.0]}))
+        .mark_rule(strokeDash=[5, 4], color="#666666")
+        .encode(x="x:Q")
+    )
+    st.altair_chart((bars + ref_line).properties(height=230), width="stretch")
+
+    if st.checkbox("Show energy pie chart", key=f"pie_toggle_{msg_idx}", value=False):
+        mode = st.radio(
+            "Pie breakdown",
+            options=["Daily guide (meal vs. remaining)", "Meal item kcal shares"],
+            horizontal=True,
+            key=f"pie_mode_{msg_idx}",
+        )
+        if mode == "Daily guide (meal vs. remaining)":
+            pie_df = pd.DataFrame(
+                [
+                    {"Slice": "This meal", "kcal": payload["meal_kcal"]},
+                    {"Slice": "Remaining guide", "kcal": payload["remaining_kcal"]},
+                ]
+            )
+        else:
+            pie_df = pd.DataFrame(payload.get("item_energy") or [])
+            if not pie_df.empty:
+                pie_df = pie_df.rename(columns={"Item": "Slice"})
+
+        if not pie_df.empty and pie_df["kcal"].sum() > 0:
+            pie = (
+                alt.Chart(pie_df)
+                .mark_arc(innerRadius=0)
+                .encode(
+                    theta=alt.Theta("kcal:Q"),
+                    color=alt.Color("Slice:N", legend=alt.Legend(title=None)),
+                    tooltip=["Slice:N", alt.Tooltip("kcal:Q", format=".0f")],
+                )
+                .properties(height=230)
+            )
+            st.altair_chart(pie, width="stretch")
+
+
+def main() -> None:
+    st.title("📊 CoFID Nutrition Q&A Bot")
+    st.caption("McCance & Widdowson (2021) — per-100g food data joined with selectable UK reference profiles")
+
+    if not DATA_PATH.exists():
+        st.error("Missing `data/cofid_foods.parquet`.")
+        st.stop()
+
+    with st.expander("Reference baseline & dataset", expanded=False):
+        profile_key = st.selectbox(
+            "Age & sex reference profile",
+            options=list(REFERENCE_PROFILES.keys()),
+            index=0,
+        )
+        energy_mode = st.radio(
+            "Daily energy guide",
+            options=["Profile default", "2,000 kcal", "2,500 kcal"],
+            horizontal=True,
+        )
+        energy_override = {
+            "Profile default": None,
+            "2,000 kcal": 2000.0,
+            "2,500 kcal": 2500.0,
+        }[energy_mode]
+
+        df, vec, matrix, simplicity = load_data(DATA_PATH)
+        search = st.text_input("Filter foods")
+        view = df[df["Food Name"].str.contains(search, case=False, na=False)] if search else df
+        st.dataframe(view.head(25), width="stretch", hide_index=True)
+
+    if "df" not in locals():
+        profile_key = "50+ Male (UK RNI)"
+        energy_override = None
+        df, vec, matrix, simplicity = load_data(DATA_PATH)
+
+    profile = build_active_profile(profile_key, energy_override)
+
+    st.session_state.setdefault(
+        "messages",
+        [
+            {
+                "role": "assistant",
+                "content": (
+                    "Ask about a food or meal—for example *400g chicken tikka masala plus two plain naan "
+                    "and pouch pilau rice*."
+                ),
+                "chart": None,
+                "note": None,
+            }
+        ],
+    )
+    st.session_state.setdefault("pending_meal", None)
+    st.session_state.setdefault("pending_slot", 0)
+    st.session_state.setdefault("pending_nutrients", [])
+
+    for idx, msg in enumerate(st.session_state.messages):
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+            if msg.get("note"):
+                st.caption(msg["note"])
+            if msg.get("chart"):
+                _render_meal_charts(msg["chart"], idx)
+
+    if st.session_state.pending_meal is not None:
+        meal_state = st.session_state.pending_meal
+        slot = st.session_state.pending_slot
+        item = meal_state[slot]
+        st.caption(f"Choose CoFID match for **{item['phrase']}** ({item['note']}):")
+        for cand in item["candidates"]:
+            label = f"{cand['Food Name']} ({cand['Food Code']})"
+            if st.button(label, key=f"pick_{slot}_{cand['Food Code']}", width="stretch"):
+                row = df[df["Food Code"] == cand["Food Code"]].iloc[0]
+                item["selected_row"] = row
+                next_slot = next(
+                    (i for i, it in enumerate(meal_state) if it["selected_row"] is None),
+                    None,
+                )
+                if next_slot is not None:
+                    st.session_state.pending_slot = next_slot
+                else:
+                    entries = [
+                        (it["selected_row"], it["grams"], it["note"], it["is_est"])
+                        for it in meal_state
+                    ]
+                    if len(entries) == 1:
+                        row, grams, note, _ = entries[0]
+                        reply = _format_single_item(
+                            row, grams, note, st.session_state.pending_nutrients, profile
+                        )
+                        chart_payload = None
+                        health_note = None
+                    else:
+                        reply, chart_payload, health_note = _format_meal(
+                            entries, st.session_state.pending_nutrients, profile
+                        )
+                    st.session_state.messages.append(
+                        {
+                            "role": "assistant",
+                            "content": reply,
+                            "chart": chart_payload,
+                            "note": health_note,
+                        }
+                    )
+                    st.session_state.pending_meal = None
+                    st.session_state.pending_slot = 0
+                    st.session_state.pending_nutrients = []
+                st.rerun()
+
+    prompt = st.chat_input("Ask a nutrition question...")
+    if prompt:
+        st.session_state.messages.append(
+            {"role": "user", "content": prompt, "chart": None, "note": None}
+        )
+        q_low = prompt.lower()
+        requested = list(
+            dict.fromkeys(
+                col for k, col in NUTRIENT_COLS.items() if re.search(rf"\b{re.escape(k)}\b", q_low)
+            )
+        )
+
+        parsed = split_meal_items(prompt)
+        meal_state = []
+        ambiguous_idx = None
+
+        for idx, (phrase, grams, note, is_est) in enumerate(parsed):
+            override_code = FOOD_CODE_OVERRIDES.get(phrase)
+            override_df = df[df["Food Code"] == override_code] if override_code else pd.DataFrame()
+            if not override_df.empty:
+                top1 = override_df.iloc[0]
+                cands = pd.DataFrame([top1])
+                confident = True
+            else:
+                cands = retrieve_candidates(phrase, df, vec, matrix, simplicity, top_k=4)
+                top1, top2 = cands.iloc[0], cands.iloc[1]
+                confident = (top1["_score"] - top2["_score"]) >= 0.05 and top1["_sim"] >= 0.15
+
+            meal_state.append(
+                {
+                    "phrase": phrase,
+                    "grams": grams,
+                    "note": note,
+                    "is_est": is_est,
+                    "candidates": cands.head(3)[["Food Code", "Food Name"]].to_dict("records"),
+                    "selected_row": top1 if confident else None,
+                }
+            )
+            if not confident and ambiguous_idx is None:
+                ambiguous_idx = idx
+
+        chart_payload = None
+        health_note = None
+        if ambiguous_idx is not None:
+            st.session_state.pending_meal = meal_state
+            st.session_state.pending_slot = ambiguous_idx
+            st.session_state.pending_nutrients = requested
+            reply = (
+                f"I found a few plausible CoFID matches for **{meal_state[ambiguous_idx]['phrase']}** "
+                "—tap one to finish the calculation."
+            )
+        else:
+            entries = [
+                (it["selected_row"], it["grams"], it["note"], it["is_est"])
+                for it in meal_state
+            ]
+            if len(entries) == 1:
+                row, grams, note, _ = entries[0]
+                reply = _format_single_item(row, grams, note, requested, profile)
+            else:
+                reply, chart_payload, health_note = _format_meal(entries, requested, profile)
+            st.session_state.pending_meal = None
+
+        st.session_state.messages.append(
+            {
+                "role": "assistant",
+                "content": reply,
+                "chart": chart_payload,
+                "note": health_note,
+            }
+        )
+        st.rerun()
+
+
+if __name__ == "__main__":
+    main()
