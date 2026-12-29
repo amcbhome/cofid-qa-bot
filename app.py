@@ -231,12 +231,14 @@ def split_meal_items(question: str) -> list[tuple[str, float, str, bool]]:
 
     items = []
     for chunk in chunks:
+        has_pouch = bool(re.search(r"\bpouch\b", chunk))
         m_grams = re.search(r"(\d+(?:\.\d+)?)\s*(g|grams?|ml)\b", chunk)
         if m_grams:
             grams = float(m_grams.group(1))
             phrase = re.sub(r"\b(no rice|chilled|pouch|pack|tray)\b", " ", chunk)
             phrase = re.sub(r"\d+(?:\.\d+)?\s*(g|grams?|ml)\b", " ", phrase).strip()
-            items.append((phrase or chunk, grams, f"{grams:.0f}g", False))
+            note = f"{grams:.0f}g, pouch basis" if has_pouch else f"{grams:.0f}g"
+            items.append((phrase or chunk, grams, note, has_pouch))
             continue
 
         m_mult = re.match(
@@ -251,15 +253,21 @@ def split_meal_items(question: str) -> list[tuple[str, float, str, bool]]:
             phrase = rest.strip()
 
         clean_phrase = re.sub(r"\b(no rice|chilled|pack|tray)\b", " ", phrase).strip()
+        clean_phrase_key = re.sub(r"\bpouch\b", " ", clean_phrase).strip()
         matched_default = next((g for k, g in DEFAULT_ITEM_GRAMS.items() if k in clean_phrase), None)
         if matched_default is not None:
             grams = count * matched_default
-            note = f"{count:g}× est. (~{grams:.0f}g total)" if count != 1.0 else f"~{grams:.0f}g est."
-            items.append((clean_phrase or phrase, grams, note, True))
+            basis = ", pouch basis" if has_pouch else ""
+            note = (
+                f"{count:g}× est. (~{grams:.0f}g total{basis})"
+                if count != 1.0
+                else f"~{grams:.0f}g est.{basis}"
+            )
+            items.append((clean_phrase_key or phrase, grams, note, True))
         else:
             grams = count * 100.0
             note = f"{count:g}× 100g" if count != 1.0 else "100g"
-            items.append((clean_phrase or phrase, grams, note, False))
+            items.append((clean_phrase_key or phrase, grams, note, False))
 
     return items
 
@@ -289,6 +297,12 @@ def _scale_row(row: pd.Series, grams: float) -> dict[str, float | None]:
         val = row.get(col)
         out[col] = float(val) * factor if col in row.index and pd.notna(val) else None
     return out
+
+
+def _classify_bar_status(col: str, pct: float) -> str:
+    if col == "Protein (g)":
+        return "Above RNI floor" if pct > 100.0 else "Within RNI floor"
+    return "Over 100%" if pct > 100.0 else "Within 100%"
 
 
 def _format_single_item(
@@ -348,12 +362,13 @@ def _build_meal_chart_payload(
             val = totals[col]
             unit, _ = NUTRIENT_META.get(col, ("", ""))
             pct = (val / target) * 100.0
+            status = _classify_bar_status(col, pct)
             bar_rows.append(
                 {
                     "Nutrient": label_lookup.get(col, col.split(" (")[0]),
                     "Pct": round(pct, 1),
-                    "Status": "Over 100%" if pct > 100.0 else "Within 100%",
-                    "Detail": f"{val:.1f} / {target:.1f} {unit} ({pct:.0f}%)",
+                    "Status": status,
+                    "Detail": f"{val:.1f} / {target:.1f} {unit} ({pct:.0f}% — {status})",
                 }
             )
 
@@ -426,11 +441,15 @@ def _format_meal(
     rows.append(f"| **% of {profile['label']}** | " + " | ".join(pct_cells) + " |")
 
     footer = (
-        "Includes rough portion estimates for unweighed items."
+        "Includes rough portion estimates for unweighed items; CoFID has no dedicated pouch-rice entry."
         if any_est
         else "Scaled from CoFID per-100g entries."
     )
-    markdown = "\n".join(rows) + f"\n\n*{footer}*"
+    health_note = (
+        "Protein above 100% RNI reflects a share above the population floor, not a physiological "
+        "overload; fat/energy headroom and fibre are usually the tighter practical checks."
+    )
+    markdown = "\n".join(rows) + f"\n\n*{footer}*\n\n<small>{health_note}</small>"
     chart_payload = _build_meal_chart_payload(entries, cols, profile)
     return markdown, chart_payload
 
@@ -451,10 +470,10 @@ def _render_meal_charts(payload: dict, msg_idx: int) -> None:
             color=alt.Color(
                 "Status:N",
                 scale=alt.Scale(
-                    domain=["Within 100%", "Over 100%"],
-                    range=["#2b7bba", "#d95f02"],
+                    domain=["Within 100%", "Within RNI floor", "Above RNI floor", "Over 100%"],
+                    range=["#2b7bba", "#4c9a8a", "#2e7d5b", "#d95f02"],
                 ),
-                legend=None,
+                legend=alt.Legend(title=None, orient="bottom"),
             ),
             tooltip=["Nutrient:N", "Detail:N"],
         )
@@ -464,7 +483,7 @@ def _render_meal_charts(payload: dict, msg_idx: int) -> None:
         .mark_rule(strokeDash=[5, 4], color="#666666")
         .encode(x="x:Q")
     )
-    st.altair_chart((bars + ref_line).properties(height=210), use_container_width=True)
+    st.altair_chart((bars + ref_line).properties(height=230), width="stretch")
 
     if st.checkbox("Show energy pie chart", key=f"pie_toggle_{msg_idx}", value=False):
         mode = st.radio(
@@ -496,7 +515,7 @@ def _render_meal_charts(payload: dict, msg_idx: int) -> None:
                 )
                 .properties(height=230)
             )
-            st.altair_chart(pie, use_container_width=True)
+            st.altair_chart(pie, width="stretch")
 
 
 def main() -> None:
@@ -527,7 +546,7 @@ def main() -> None:
         df, vec, matrix, simplicity = load_data(DATA_PATH)
         search = st.text_input("Filter foods")
         view = df[df["Food Name"].str.contains(search, case=False, na=False)] if search else df
-        st.dataframe(view.head(25), use_container_width=True, hide_index=True)
+        st.dataframe(view.head(25), width="stretch", hide_index=True)
 
     if "df" not in locals():
         profile_key = "50+ Male (UK RNI)"
@@ -566,7 +585,7 @@ def main() -> None:
         st.caption(f"Choose CoFID match for **{item['phrase']}** ({item['note']}):")
         for cand in item["candidates"]:
             label = f"{cand['Food Name']} ({cand['Food Code']})"
-            if st.button(label, key=f"pick_{slot}_{cand['Food Code']}", use_container_width=True):
+            if st.button(label, key=f"pick_{slot}_{cand['Food Code']}", width="stretch"):
                 row = df[df["Food Code"] == cand["Food Code"]].iloc[0]
                 item["selected_row"] = row
                 next_slot = next(
