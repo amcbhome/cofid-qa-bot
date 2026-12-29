@@ -336,23 +336,14 @@ def _build_meal_chart_payload(
 ) -> dict:
     totals = {col: 0.0 for col in cols}
     has_any = {col: False for col in cols}
-    item_energy = []
 
-    for row, grams, note, _ in entries:
+    for row, grams, _, _ in entries:
         scaled = _scale_row(row, grams)
         for col in cols:
             val = scaled.get(col)
             if val is not None:
                 totals[col] += val
                 has_any[col] = True
-        kcal_val = scaled.get("Energy (kcal) (kcal)")
-        if kcal_val is not None:
-            item_energy.append(
-                {
-                    "Item": f"{row['Food Name']} ({note})",
-                    "kcal": float(kcal_val),
-                }
-            )
 
     bar_rows = []
     label_lookup = dict(TABLE_COLS)
@@ -372,18 +363,71 @@ def _build_meal_chart_payload(
                 }
             )
 
-    energy_target = float(profile["targets"].get("Energy (kcal) (kcal)", 2000.0))
-    meal_kcal = float(totals.get("Energy (kcal) (kcal)", 0.0))
-    remaining_kcal = max(energy_target - meal_kcal, 0.0)
-
     return {
         "profile_label": profile["label"],
         "bar_rows": bar_rows,
-        "energy_target": energy_target,
-        "meal_kcal": meal_kcal,
-        "remaining_kcal": remaining_kcal,
-        "item_energy": item_energy,
     }
+
+
+def _build_health_note(
+    totals: dict[str, float],
+    has_any: dict[str, bool],
+    cols: list[str],
+    profile: dict,
+    any_est: bool,
+) -> str:
+    pcts: dict[str, float] = {}
+    for col in cols:
+        target = profile["targets"].get(col)
+        if has_any.get(col) and target:
+            pcts[col] = (totals[col] / target) * 100.0
+
+    parts: list[str] = []
+
+    prot_pct = pcts.get("Protein (g)")
+    if prot_pct is not None:
+        if prot_pct > 100.0:
+            parts.append(
+                f"Protein at ~{prot_pct:.0f}% is not a problem as it sits above a population RNI "
+                "floor rather than a toxicity limit"
+            )
+        elif prot_pct < 50.0:
+            parts.append(f"Protein is modest (~{prot_pct:.0f}% of RNI floor), leaving room in later meals")
+
+    tight = []
+    for col, label in [
+        ("Fat (g)", "fat"),
+        ("Energy (kcal) (kcal)", "energy"),
+        ("Carbohydrate (g)", "carbs"),
+    ]:
+        p = pcts.get(col)
+        if p is not None and p >= 80.0:
+            rem = max(100.0 - p, 0.0)
+            tight.append(f"{label} (~{rem:.0f}% left)" if rem > 0 else f"{label} (over guide)")
+
+    if tight:
+        parts.append("your remaining quota is tightest on " + ", ".join(tight))
+    else:
+        rem_bits = []
+        for col, label in [("Energy (kcal) (kcal)", "energy"), ("Fat (g)", "fat")]:
+            p = pcts.get(col)
+            if p is not None:
+                rem_bits.append(f"{label} ~{max(100.0 - p, 0.0):.0f}%")
+        if rem_bits:
+            parts.append("remaining guide headroom is roughly " + ", ".join(rem_bits))
+
+    fib_pct = pcts.get("AOAC fibre (g)")
+    if fib_pct is not None and fib_pct < 40.0:
+        parts.append(f"fibre is low (~{fib_pct:.0f}% of daily target)")
+
+    if not parts:
+        parts.append("figures reflect a single meal against the selected daily baseline")
+
+    note = "; ".join(parts)
+    if any_est:
+        note += "—however, unweighed items use rough portion estimates"
+    note += "; daily balance and personal medical advice still take precedence."
+    return note[0].upper() + note[1:]
 
 
 def _format_meal(
@@ -399,12 +443,14 @@ def _format_meal(
 
     totals = {col: 0.0 for col in cols}
     has_any = {col: False for col in cols}
+    any_est = False
 
     header_row = "| Item (CoFID Code & Portion) | " + " | ".join(headers) + " |"
     align_row = "|:---|" + "|".join([":---:"] * len(headers)) + "|"
     rows = [header_row, align_row]
 
-    for row, grams, note, _ in entries:
+    for row, grams, note, is_est in entries:
+        any_est = any_est or is_est
         scaled = _scale_row(row, grams)
         cells = []
         for col in cols:
@@ -438,12 +484,7 @@ def _format_meal(
     rows.append("| **Meal Total** | " + " | ".join(total_cells) + " |")
     rows.append(f"| **% of {profile['label']}** | " + " | ".join(pct_cells) + " |")
 
-    health_note = (
-        "100%+ protein is not a problem as it sits above a population RNI floor rather than a "
-        "toxicity limit; your remaining quota on fat, energy, and fibre is usually the tighter "
-        "practical check—however, single-meal figures still depend on the rest of your day and "
-        "any personal medical advice."
-    )
+    health_note = _build_health_note(totals, has_any, cols, profile, any_est)
     markdown = "\n".join(rows)
     chart_payload = _build_meal_chart_payload(entries, cols, profile)
     return markdown, chart_payload, health_note
@@ -480,38 +521,6 @@ def _render_meal_charts(payload: dict, msg_idx: int) -> None:
     )
     st.altair_chart((bars + ref_line).properties(height=230), width="stretch")
 
-    if st.checkbox("Show energy pie chart", key=f"pie_toggle_{msg_idx}", value=False):
-        mode = st.radio(
-            "Pie breakdown",
-            options=["Daily guide (meal vs. remaining)", "Meal item kcal shares"],
-            horizontal=True,
-            key=f"pie_mode_{msg_idx}",
-        )
-        if mode == "Daily guide (meal vs. remaining)":
-            pie_df = pd.DataFrame(
-                [
-                    {"Slice": "This meal", "kcal": payload["meal_kcal"]},
-                    {"Slice": "Remaining guide", "kcal": payload["remaining_kcal"]},
-                ]
-            )
-        else:
-            pie_df = pd.DataFrame(payload.get("item_energy") or [])
-            if not pie_df.empty:
-                pie_df = pie_df.rename(columns={"Item": "Slice"})
-
-        if not pie_df.empty and pie_df["kcal"].sum() > 0:
-            pie = (
-                alt.Chart(pie_df)
-                .mark_arc(innerRadius=0)
-                .encode(
-                    theta=alt.Theta("kcal:Q"),
-                    color=alt.Color("Slice:N", legend=alt.Legend(title=None)),
-                    tooltip=["Slice:N", alt.Tooltip("kcal:Q", format=".0f")],
-                )
-                .properties(height=230)
-            )
-            st.altair_chart(pie, width="stretch")
-
 
 def main() -> None:
     st.title("📊 CoFID Nutrition Q&A Bot")
@@ -539,9 +548,6 @@ def main() -> None:
         }[energy_mode]
 
         df, vec, matrix, simplicity = load_data(DATA_PATH)
-        search = st.text_input("Filter foods")
-        view = df[df["Food Name"].str.contains(search, case=False, na=False)] if search else df
-        st.dataframe(view.head(25), width="stretch", hide_index=True)
 
     if "df" not in locals():
         profile_key = "50+ Male (UK RNI)"
