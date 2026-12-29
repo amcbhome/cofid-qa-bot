@@ -399,14 +399,12 @@ def _format_meal(
 
     totals = {col: 0.0 for col in cols}
     has_any = {col: False for col in cols}
-    any_est = False
 
     header_row = "| Item (CoFID Code & Portion) | " + " | ".join(headers) + " |"
     align_row = "|:---|" + "|".join([":---:"] * len(headers)) + "|"
     rows = [header_row, align_row]
 
-    for row, grams, note, is_est in entries:
-        any_est = any_est or is_est
+    for row, grams, note, _ in entries:
         scaled = _scale_row(row, grams)
         cells = []
         for col in cols:
@@ -440,16 +438,13 @@ def _format_meal(
     rows.append("| **Meal Total** | " + " | ".join(total_cells) + " |")
     rows.append(f"| **% of {profile['label']}** | " + " | ".join(pct_cells) + " |")
 
-    footer = (
-        "Includes rough portion estimates for unweighed items; CoFID has no dedicated pouch-rice entry."
-        if any_est
-        else "Scaled from CoFID per-100g entries."
-    )
     health_note = (
-        "Protein above 100% RNI reflects a share above the population floor, not a physiological "
-        "overload; fat/energy headroom and fibre are usually the tighter practical checks."
+        "100%+ protein is not a problem as it sits above a population RNI floor rather than a "
+        "toxicity limit; your remaining quota on fat, energy, and fibre is usually the tighter "
+        "practical check—however, single-meal figures still depend on the rest of your day and "
+        "any personal medical advice."
     )
-    markdown = "\n".join(rows) + f"\n\n*{footer}*"
+    markdown = "\n".join(rows)
     chart_payload = _build_meal_chart_payload(entries, cols, profile)
     return markdown, chart_payload, health_note
 
