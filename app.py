@@ -390,7 +390,7 @@ def _format_meal(
     entries: list[tuple[pd.Series, float, str, bool]],
     requested_cols: list[str],
     profile: dict,
-) -> tuple[str, dict]:
+) -> tuple[str, dict, str]:
     cols = requested_cols if requested_cols else [c for c, _ in TABLE_COLS]
     headers = [label for col, label in TABLE_COLS if col in cols]
     if not headers:
@@ -449,9 +449,9 @@ def _format_meal(
         "Protein above 100% RNI reflects a share above the population floor, not a physiological "
         "overload; fat/energy headroom and fibre are usually the tighter practical checks."
     )
-    markdown = "\n".join(rows) + f"\n\n*{footer}*\n\n<small>{health_note}</small>"
+    markdown = "\n".join(rows) + f"\n\n*{footer}*"
     chart_payload = _build_meal_chart_payload(entries, cols, profile)
-    return markdown, chart_payload
+    return markdown, chart_payload, health_note
 
 
 def _render_meal_charts(payload: dict, msg_idx: int) -> None:
@@ -565,6 +565,7 @@ def main() -> None:
                     "and pouch pilau rice*."
                 ),
                 "chart": None,
+                "note": None,
             }
         ],
     )
@@ -575,6 +576,8 @@ def main() -> None:
     for idx, msg in enumerate(st.session_state.messages):
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
+            if msg.get("note"):
+                st.caption(msg["note"])
             if msg.get("chart"):
                 _render_meal_charts(msg["chart"], idx)
 
@@ -602,12 +605,18 @@ def main() -> None:
                     if len(entries) == 1:
                         reply = _format_single_item(*entries[0], st.session_state.pending_nutrients, profile)
                         chart_payload = None
+                        health_note = None
                     else:
-                        reply, chart_payload = _format_meal(
+                        reply, chart_payload, health_note = _format_meal(
                             entries, st.session_state.pending_nutrients, profile
                         )
                     st.session_state.messages.append(
-                        {"role": "assistant", "content": reply, "chart": chart_payload}
+                        {
+                            "role": "assistant",
+                            "content": reply,
+                            "chart": chart_payload,
+                            "note": health_note,
+                        }
                     )
                     st.session_state.pending_meal = None
                     st.session_state.pending_slot = 0
@@ -616,7 +625,9 @@ def main() -> None:
 
     prompt = st.chat_input("Ask a nutrition question...")
     if prompt:
-        st.session_state.messages.append({"role": "user", "content": prompt, "chart": None})
+        st.session_state.messages.append(
+            {"role": "user", "content": prompt, "chart": None, "note": None}
+        )
         q_low = prompt.lower()
         requested = list(
             dict.fromkeys(
@@ -654,6 +665,7 @@ def main() -> None:
                 ambiguous_idx = idx
 
         chart_payload = None
+        health_note = None
         if ambiguous_idx is not None:
             st.session_state.pending_meal = meal_state
             st.session_state.pending_slot = ambiguous_idx
@@ -670,11 +682,16 @@ def main() -> None:
             if len(entries) == 1:
                 reply = _format_single_item(*entries[0], requested, profile)
             else:
-                reply, chart_payload = _format_meal(entries, requested, profile)
+                reply, chart_payload, health_note = _format_meal(entries, requested, profile)
             st.session_state.pending_meal = None
 
         st.session_state.messages.append(
-            {"role": "assistant", "content": reply, "chart": chart_payload}
+            {
+                "role": "assistant",
+                "content": reply,
+                "chart": chart_payload,
+                "note": health_note,
+            }
         )
         st.rerun()
 
